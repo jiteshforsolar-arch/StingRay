@@ -1,0 +1,96 @@
+import adi
+import time
+
+# Physical Register Addresses for Receive Gain/Attenuator (CH1 to CH4)
+RX_GAIN_REGS = [0x010, 0x011, 0x012, 0x013]
+
+# 1. Configuration Dictionary for Individual Control
+# gain: MUST be 0 to 127 (Controls the VGA)
+# attn_bypass: True (Bypass for Max Power) | False (Insert -15dB Drop)
+rx_configs = [
+    {"enable": True, "gain": 127, "phase": 0,  "attn_bypass": True},   # Element 1
+    {"enable": True, "gain": 127, "phase": 10, "attn_bypass": True},   # Element 2
+    {"enable": True, "gain": 127, "phase": 20, "attn_bypass": False},  # Element 3
+    {"enable": True, "gain": 127, "phase": 30, "attn_bypass": False}   # Element 4
+]
+
+# 2. Initialization
+# uri="local:" is added so the ZCU102 knows to talk to its physical PMOD pins
+device = adi.adar1000(
+    uri="local:",
+    chip_id="csb1_chip1",
+    array_element_map=[[1, 2, 3, 4]],
+    channel_element_map=[2, 1, 4, 3],
+)
+
+# 3. Mode Configuration
+DEVICE_MODE = "rx"
+if DEVICE_MODE == "rx":
+    # Configure the device for Rx mode
+    device.mode = "rx"
+
+    # THE LNA FIX: The ADTR1107 LNA is inherently self-biased. 
+    # We MUST disable the ADAR1000 output to keep the LNA gate floating at 0V.
+    # Forcing -0.7V here will pinch off the signal and hide the attenuator jump.
+    device.lna_bias_out_enable = False 
+
+    # 4. Apply Individual Element Configurations
+    for i, channel in enumerate(device.channels):
+        config = rx_configs[i]
+        
+        # Enable or disable the specific channel
+        channel.rx_enable = config["enable"]
+        
+        if config["enable"]:
+            # Let the driver handle phase normally
+            channel.rx_phase = config["phase"]
+            
+            # --- SURGICAL SPI OVERRIDE ---
+            # 1. Ensure VGA gain is strictly capped at 127 (0x7F)
+            vga_gain = config["gain"] & 0x7F 
+            
+            # 2. Set Bit 7 (0x80) if bypassing the 15dB attenuator
+            attn_bit = 0x80 if config["attn_bypass"] else 0x00 
+            
+            # 3. Combine them into one raw hex byte and push directly to silicon
+            raw_byte = vga_gain | attn_bit
+            device._ctrl.reg_write(RX_GAIN_REGS[i], raw_byte)
+            
+        else:
+            # Write zeros to raw SPI if disabled
+            device._ctrl.reg_write(RX_GAIN_REGS[i], 0x00)
+
+# 5. Latch in the new gains & phases
+if device.mode == "rx":
+    # Latch the driver-level settings (like Phase)
+    device.latch_rx_settings()
+    
+    # Latch the raw SPI overrides (Address 0x028 triggers the hardware RX Load)
+    device._ctrl.reg_write(0x028, 0x02)
+    
+    print("\n[SUCCESS] Settings Latched directly to ADAR1000 Hardware.\n")
+
+time.sleep(0.5) # Brief pause to allow hardware to settle
+
+# 6. SPI Readback Verification
+print("--- SPI Register Readback ---")
+for i, channel in enumerate(device.channels):
+    readback_phase = float(channel.rx_phase) 
+    
+    # Read the raw physical byte directly from the silicon
+    raw_val = device._ctrl.reg_read(RX_GAIN_REGS[i])
+    
+    # Decode the 8-bit byte back into VGA gain and Attenuator status
+    rb_vga = raw_val & 0x7F
+    rb_attn_bypassed = bool(raw_val & 0x80)
+    
+    status = "BYPASSED (Max Power)" if rb_attn_bypassed else "INSERTED (-15dB Drop)"
+    
+    setup_phase = rx_configs[i]["phase"]
+    setup_gain = rx_configs[i]["gain"] if rx_configs[i]["enable"] else 0
+    
+    print(f"Element {i+1} (Reg {hex(RX_GAIN_REGS[i])}):")
+    print(f"  -> Demanded VGA Gain: {setup_gain} | Readback VGA: {rb_vga}")
+    print(f"  -> Attenuator Status: {status}")
+    print(f"  -> Demanded Phase: {setup_phase}° | Readback Phase: {readback_phase:>5.1f}°")
+    print("-" * 35)
