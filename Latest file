@@ -1,0 +1,262 @@
+import os
+import csv
+import sys
+import time
+from datetime import datetime
+import pyvisa
+import adi
+from tqdm import tqdm
+from equipment import PNA
+
+# ==========================================
+# 0. SETUP & PARAMETERS
+# ==========================================
+engineer = "Mayank Sisodiya"
+PNA_IP = "192.168.200.104"
+
+# Test results folder and file
+folder_name = "Beamformer_Results"
+result_file = "Beamformer_calibration"
+
+# DUT Settings
+test_mode = "TX"  # "TX" or "RX"
+element = "1_1"   # adar1000_csb[CELL_no.][Channel_no.]
+
+# DUT Gain and Phase range
+gains = range(0, 128, 120)       # 0 to 127
+phases = range(0, 181, 100)      # 0 to 180
+fixed_attenuation_15dB = "enable"  # "enable" or "disable"
+
+# Invert logic: bypass is True if attenuation is disabled
+bypass_15dB = (fixed_attenuation_15dB.lower() == "disable")
+
+# Marker frequencies in Hz
+marker_freqs = [9.975e9, 10.000e9, 10.025e9]
+
+# ==========================================
+# 1. HARDWARE HELPERS (DIRECT SPI)
+# ==========================================
+TX_GAIN_REGS = {1: 0x01C, 2: 0x01D, 3: 0x01E, 4: 0x01F}
+
+def set_tx_power_direct(adar_device, channel_num, gain_val, bypass_attn):
+    reg_addr = TX_GAIN_REGS[channel_num]
+    raw_val = int(gain_val) & 0x7F
+    if bypass_attn:
+        raw_val |= 0x80
+    adar_device._ctrl.reg_write(reg_addr, raw_val)
+
+def read_adar_temperature(adar_device):
+    """
+    Reads internal ADC for temperature via Direct SPI.
+    ADC_CTRL (0x032): ADC_EN(Bit 6), CLK_EN(Bit 5), ST_CONV(Bit 4), MUX=000
+    Command = 0x70
+    """
+    try:
+        adar_device._ctrl.reg_write(0x032, 0x70)
+        time.sleep(0.005) # Wait 5ms for conversion
+        raw_adc = adar_device._ctrl.reg_read(0x033)
+        
+        # Formula: Temp = 25C + ((Raw - 145) / 0.8)
+        calc_temp = 25.0 + ((raw_adc - 145) / 0.8)
+        return round(calc_temp, 1)
+    except Exception:
+        return "ERR"
+
+def read_adar_coupled_pwr(adar_device, channel_num):
+    """
+    Reads internal ADC for RF detector coupled power via Direct SPI.
+    MUX_SEL (Bits 3:1): Det1=0b001, Det2=0b010, Det3=0b011, Det4=0b100
+    """
+    try:
+        # Shift the channel number left by 1 to align with Bits [3:1]
+        mux_sel = (channel_num & 0x07) << 1
+        
+        # Combine ADC Enables (0x70) with the dynamic MUX selection
+        adc_cmd = 0x70 | mux_sel
+        
+        adar_device._ctrl.reg_write(0x032, adc_cmd)
+        time.sleep(0.005) # Wait 5ms for conversion
+        raw_adc = adar_device._ctrl.reg_read(0x033)
+        
+        # Returns raw decimal ADC code (0-255). 
+        return raw_adc
+    except Exception:
+        return "ERR"
+
+# ==========================================
+# 2. INITIALIZATION
+# ==========================================
+print(f"Connecting to VNA at {PNA_IP}...")
+try:
+    pna = PNA(PNA_IP)
+except pyvisa.errors.VisaIOError as e:
+    sys.exit(f"VISA Communication Error: {e}")
+
+idn = pna.get_idn()
+equipment_manufacturer = idn.get("manufacturer", "Keysight")
+equipment_model = idn.get("model", "PNA")
+equipment_name = idn.get("name", "Network Analyzer")
+equipment_sr_no = idn.get("serial", "N/A")
+equipment_firmware = idn.get("firmware", "N/A")
+lab_temp = 25
+
+print(f"PNA Connected: {equipment_manufacturer} {equipment_model}")
+
+# Set up storage directory & file name
+os.makedirs(folder_name, exist_ok=True)
+file_number = 1
+while os.path.exists(os.path.join(folder_name, f"{result_file}_{test_mode}_{file_number:03d}.csv")):
+    file_number += 1
+csv_path = os.path.join(folder_name, f"{result_file}_{test_mode}_{file_number:03d}.csv")
+
+# Initialize PNA State & Calibration
+print("Configuring PNA user preset and calibration...")
+pna.recall_user_preset()
+time.sleep(1.0)
+pna.load_calibration(r"D:\Cal_file\2port_cal_9.5G_10.5G_1.csa")
+time.sleep(1.0)
+
+# Configure Static Markers once (Traces 1, 2, 3)
+for trace_idx in [1, 2, 3]:
+    for mark_idx, freq in enumerate(marker_freqs, start=1):
+        pna.set_marker(trace_no=trace_idx, marker_no=mark_idx, freq_hz=freq)
+
+# Connect ADAR1000 via IIO
+print("Connecting to local ZCU102 IIO context...")
+try:
+    device = adi.adar1000(
+        uri="ip:analog.local",
+        chip_id=f"adar1000_csb_{element}",
+        array_element_map=[[1, 2, 3, 4]],
+        channel_element_map=[2, 1, 4, 3]
+    )
+    device.mode = test_mode.lower()
+except Exception as e:
+    pna.close()
+    sys.exit(f"Failed to connect to ADAR1000: {e}")
+
+# Target Channel 1 setup
+target_idx = 0
+ch_num = target_idx + 1
+
+# Reset all channels to safe defaults
+for i, c in enumerate(device.channels):
+    c.tx_enable = False
+    c.pa_bias_on = 0.0
+    c.tx_phase = 0
+    set_tx_power_direct(device, i + 1, 0x00, False)
+
+target_channel = device.channels[target_idx]
+target_channel.tx_enable = True
+target_channel.pa_bias_on = -1.1
+
+start_time = datetime.now()
+
+# ==========================================
+# 3. MEASUREMENT EXECUTION
+# ==========================================
+total_iterations = len(gains) * len(phases)
+pna.set_rf_power(-28)
+pna.rf_on()  # Leave RF on during sequence to prevent constant ALC settling toggles
+
+try:
+    with open(csv_path, "w", newline="") as file:
+        writer = csv.writer(file)
+        # Header Metadata
+        writer.writerow(["Date", start_time.strftime("%Y-%m-%d")])
+        writer.writerow(["Start Time", start_time.strftime("%H:%M:%S")])
+        writer.writerow(["Instrument Manufacturer", equipment_manufacturer])
+        writer.writerow(["Instrument Name", equipment_name])
+        writer.writerow(["Instrument Model", equipment_model])
+        writer.writerow(["Instrument Sr. no.", equipment_sr_no])
+        writer.writerow(["Instrument Firmware", equipment_firmware])
+        writer.writerow(["LAB Temperature", f"{lab_temp} °C"])
+        writer.writerow(["Test Engineer", engineer])
+        writer.writerow([])
+        writer.writerow([
+            "Element No.", "Frequency (MHz)", "MODE", "SET Gain (dB)", "SET Phase (deg)",
+            "Meas. Gain(dB)", "Meas. Phase(deg)", "15dB Attenuation State",
+            "Input Power (dBm)", "Output Power (dBm)", "Output Coupled Power (ADC Code)",
+            "DUT Temperature (°C)", "Measured Voltage(V)", "Measured Current(A)"
+        ])
+
+        with tqdm(total=total_iterations, desc="Beamformer Calibration", unit="pt", colour="green", ncols=110) as pbar:
+            for gain in gains:
+                for phase in phases:
+                    # 1. Hardware State Update
+                    set_tx_power_direct(device, ch_num, gain, bypass_15dB)
+                    target_channel.tx_phase = phase
+                    device.latch_tx_settings()
+
+                    # Settle time (allow phase/gain shift & PNA trace update)
+                    time.sleep(0.05)
+
+                    # 2. Query Markers
+                    meas_data = []
+                    for m_idx in [1, 2, 3]:
+                        _, g_val = pna.read_marker(trace_no=1, marker_no=m_idx)
+                        _, ph_val = pna.read_marker(trace_no=2, marker_no=m_idx)
+                        _, pwr_val = pna.read_marker(trace_no=3, marker_no=m_idx)
+                        meas_data.append((g_val, ph_val, pwr_val))
+
+                    in_pwr = pna.get_rf_power()
+                    
+                    # 3. Read Internal ADCs via direct SPI
+                    dut_temp = read_adar_temperature(device)
+                    cupl_adc_code = read_adar_coupled_pwr(device, ch_num)
+
+                    meas_voltage = 12.5  # DC power supply telemetry placeholder
+                    meas_current = 0.450
+
+                    # 4. Log 3 frequencies to CSV
+                    for idx, freq_hz in enumerate(marker_freqs):
+                        g_val, ph_val, pwr_val = meas_data[idx]
+                        writer.writerow([
+                            element,
+                            round(freq_hz / 1e6, 2),
+                            test_mode,
+                            gain,
+                            phase,
+                            round(g_val, 2),
+                            round(ph_val, 2),
+                            fixed_attenuation_15dB,
+                            in_pwr,
+                            round(pwr_val, 2),
+                            cupl_adc_code,
+                            dut_temp,
+                            meas_voltage,
+                            meas_current
+                        ])
+
+                    pbar.update(1)
+
+except KeyboardInterrupt:
+    print("\n[ABORT] User interrupted calibration.")
+
+finally:
+    print("\nSafely disabling RF and resetting DUT...")
+    try:
+        pna.rf_off()
+    except Exception:
+        pass
+
+    try:
+        target_channel.tx_enable = False
+        target_channel.pa_bias_on = 0.0
+        set_tx_power_direct(device, ch_num, 0x00, False)
+        device.latch_tx_settings()
+    except Exception:
+        pass
+
+    pna.close()
+
+    # Append completion metrics
+    end_time = datetime.now()
+    duration = round((end_time - start_time).total_seconds(), 2)
+    with open(csv_path, "a", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow([])
+        writer.writerow(["End Time", end_time.strftime("%H:%M:%S")])
+        writer.writerow(["Duration (sec)", duration])
+
+    print(f"Test complete. Logged to: {csv_path}")
