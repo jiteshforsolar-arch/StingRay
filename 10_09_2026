@@ -1,0 +1,289 @@
+import adi
+import os
+import csv
+import sys
+import time
+import pyvisa
+from datetime import datetime
+from tqdm import tqdm
+
+# =============================================================
+# SETUP & PARAMETERS
+# =============================================================
+VNA_IP_ADDRESS = "192.168.1.100"
+BASE_NAME = "Beamformer_calibration"
+TEST_MODE = "TX"
+LAB_TEMP = 25
+ENGINEER = "Mayank Sisodiya"
+
+# VNA Trace Mapping (Configure these to match your PNA display)
+TR_GAIN  = 2
+TR_PHASE = 5
+
+# Hardware Register Maps
+TX_GAIN_REGS = {1: 0x01C, 2: 0x01D, 3: 0x01E, 4: 0x01F}
+
+# =============================================================
+# INSTRUMENT CLASSES (From Your Code)
+# =============================================================
+model_map = {
+    "N9021B": "MXA Signal Analyzer",
+    "M9484C": "VXG Signal Generator",
+    "N5227B": "PNA Network Analyzer",
+    "MSOV164A": "Mixed Signal Oscilloscope",
+}
+
+class SCPIInstrument:
+    def __init__(self, resource_string, timeout=5000):
+        self.rm = pyvisa.ResourceManager('@py')
+        self.inst = self.rm.open_resource(resource_string)
+        self.inst.read_termination = '\n'
+        self.inst.write_termination = '\n'
+        self.inst.timeout = timeout
+
+    def check_scpi_error(self):
+        while True:
+            response = self.inst.query("SYST:ERR?").strip()
+            code, msg = response.split(",", 1)
+            code = int(code)
+            if code == 0:
+                break
+            print(f"[SCPI ERROR] {code}: {msg}")
+        return code, msg
+
+    def scpi_write(self, cmd):
+        self.inst.write(cmd)
+        self.check_scpi_error()
+
+    def scpi_query(self, cmd):
+        response = self.inst.query(cmd).strip()
+        self.check_scpi_error()
+        return response
+
+    def get_idn(self):
+        manufacturer, model, serial, firmware = (self.scpi_query("*IDN?").split(","))
+        return {
+            "manufacturer": manufacturer,
+            "model": model,
+            "name": model_map.get(model, model),
+            "serial": serial,
+            "firmware": firmware
+        }
+
+    def close(self):
+        if self.inst:
+            self.inst.close()
+            print("Instrument connection closed.")
+
+class PNA(SCPIInstrument):
+    def __init__(self, ip_address, port=5025):
+        resource_string = f"TCPIP0::{ip_address}::{port}::SOCKET"
+        super().__init__(resource_string)
+    
+    def set_marker(self, trace_no, marker_no, freq_hz):
+        self.scpi_write(f"CALC1:PAR:MNUM {trace_no}")
+        self.scpi_write(f"CALC1:MARK{marker_no}:STAT ON")
+        self.scpi_write(f"CALC1:MARK{marker_no}:X {freq_hz}")
+
+    def read_marker(self, trace_no, marker_no):
+        self.scpi_write(f"CALC1:PAR:MNUM {trace_no}")
+        freq = float(self.scpi_query(f"CALC1:MARK{marker_no}:X?"))
+        y_data = self.scpi_query(f"CALC1:MARK{marker_no}:Y?")
+        values = [float(x) for x in y_data.split(",")]
+        return freq, values[0]       
+
+    def rf_state(self):
+        return bool(int(self.scpi_query("OUTP?")))
+
+    def rf_on(self):
+        self.scpi_write("OUTP ON")
+        self.rf_state()
+
+    def rf_off(self):
+        self.scpi_write("OUTP OFF")
+        self.rf_state()
+
+
+# =============================================================
+# ADAR1000 HARDWARE OVERRIDES
+# =============================================================
+def set_tx_power_direct(adar_device, channel_num, gain_val, bypass_attn):
+    """Bypasses driver limits to write 8-bit gain/attenuator register."""
+    reg_addr = TX_GAIN_REGS[channel_num]
+    raw_val = int(gain_val) & 0x7F
+    if bypass_attn:
+        raw_val |= 0x80
+    adar_device._ctrl.reg_write(reg_addr, raw_val)
+
+def read_adar_temperature(adar_device):
+    """Reads raw ADC Channel 4 and calculates true silicon temperature."""
+    try:
+        adc_cmd = 0x80 | (4 & 0x07)
+        adar_device._ctrl.reg_write(0x032, adc_cmd)
+        time.sleep(0.005)
+        raw_adc = adar_device._ctrl.reg_read(0x033)
+        calc_temp = 25.0 + ((raw_adc - 145) / 0.8)
+        return f"{calc_temp:.1f}"
+    except:
+        return "ERR"
+
+
+# =============================================================
+# MAIN EXECUTION
+# =============================================================
+if __name__ == "__main__":
+    
+    # 1. Connect VNA 
+    print(f"Connecting to VNA at {VNA_IP_ADDRESS}...")
+    try:
+        pna = PNA(ip_address=VNA_IP_ADDRESS)
+        idn_info = pna.get_idn()
+        print(f"VNA Connected: {idn_info['manufacturer']} {idn_info['model']}")
+        pna.rf_off() # Ensure RF is off globally before starting
+    except Exception as e:
+        sys.exit(f"VISA Communication Error: {e}")
+
+    # 2. Connect ADAR1000
+    print("Connecting to local ZCU102 IIO context...")
+    try:
+        device = adi.adar1000(uri="local:", chip_id="csb1_chip1", 
+                              array_element_map=[[1, 2, 3, 4]], 
+                              channel_element_map=[2, 1, 4, 3])
+        device.mode = TEST_MODE.lower()
+    except Exception as e:
+        sys.exit(f"Failed to connect to ADAR1000: {e}")
+
+    # 3. Calibration Setup
+    target_idx = 0  # Isolate CH1
+    ch_num = target_idx + 1
+    
+    for i, c in enumerate(device.channels):
+        c.tx_enable = False
+        c.pa_bias_on = 0.0
+        c.tx_phase = 0
+        set_tx_power_direct(device, i + 1, 0x00, False)
+        
+    target_channel = device.channels[target_idx]
+    target_channel.tx_enable = True
+    target_channel.pa_bias_on = -1.1
+    fixed_attenuation_bypass = True 
+
+    # Generate Sweep Lists
+    gains = list(range(0, 128, 20))    
+    phases = []
+    p = 0.0
+    while p <= 180:
+        phases.append(p)
+        p += 11.2
+        
+    total_iterations = len(gains) * len(phases)
+    hold_time = 0.5 
+    
+    # 4. CSV Setup
+    results_dir = r"Beamformer_Results"
+    os.makedirs(results_dir, exist_ok=True)
+
+    file_number = 1
+    while os.path.exists(os.path.join(results_dir, f"{BASE_NAME}_{TEST_MODE}_{file_number:03d}.csv")):
+        file_number += 1
+    file_name = os.path.join(results_dir, f"{BASE_NAME}_{TEST_MODE}_{file_number:03d}.csv")
+
+    start_time = datetime.now()
+
+    with open(file_name, "w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(["Date", start_time.strftime("%Y-%m-%d")])
+        writer.writerow(["Start Time", start_time.strftime("%H:%M:%S")])
+        writer.writerow(["Instrument Manufacturer", idn_info["manufacturer"]])
+        writer.writerow(["Instrument Name", idn_info["name"]])
+        writer.writerow(["Instrument Model", idn_info["model"]])
+        writer.writerow(["Instrument Sr. no.", idn_info["serial"]])
+        writer.writerow(["Instrument Firmware", idn_info["firmware"]])
+        writer.writerow(["LAB Temperature", f"{LAB_TEMP} °C"])
+        writer.writerow(["Test Engineer", ENGINEER])
+        writer.writerow([])
+        writer.writerow([
+            "Frequency", "Demanded Gain", "Demanded Phase", "Readback Gain", 
+            "Readback Phase", "Attenuator Status", "Gain (Measured)", 
+            "Phase (Measured)", "DUT Temperature (C)"
+        ])
+        file.flush()
+        
+        # 5. Execution Loop
+        try:
+            # Set up VNA Marker Frequencies once
+            pna.set_marker(TR_GAIN, 1, 10e9)      # M1: 10 GHz
+            pna.set_marker(TR_GAIN, 2, 9.975e9)   # M2: 9.975 GHz
+            pna.set_marker(TR_GAIN, 3, 10.025e9)  # M3: 10.025 GHz
+            
+            pna.set_marker(TR_PHASE, 1, 10e9)
+            pna.set_marker(TR_PHASE, 2, 9.975e9)
+            pna.set_marker(TR_PHASE, 3, 10.025e9)
+
+            with tqdm(total=total_iterations, desc="Beamformer Calibration", unit="pt", colour="blue", ncols=120) as pbar:
+                for gain in gains:
+                    if gain > 127: gain = 127
+                    
+                    for phase in phases:
+                        
+                        # Apply ADAR settings
+                        set_tx_power_direct(device, ch_num, gain, fixed_attenuation_bypass)
+                        target_channel.tx_phase = phase
+                        device.latch_tx_settings()
+                        
+                        # Thermal Safety ON
+                        pna.rf_on()
+                        time.sleep(hold_time) 
+                        
+                        # Read VNA Markers 
+                        _, gn_m2 = pna.read_marker(TR_GAIN, 2)
+                        _, ph_m2 = pna.read_marker(TR_PHASE, 2)
+                        
+                        _, gn_m1 = pna.read_marker(TR_GAIN, 1)
+                        _, ph_m1 = pna.read_marker(TR_PHASE, 1)
+                        
+                        _, gn_m3 = pna.read_marker(TR_GAIN, 3)
+                        _, ph_m3 = pna.read_marker(TR_PHASE, 3)
+                        
+                        # Read internal Temp
+                        dut_temp = read_adar_temperature(device)
+                        
+                        # Thermal Safety OFF
+                        pna.rf_off()
+                        
+                        # Log to CSV (3 Rows per step sequentially)
+                        att_state = "BYP" if fixed_attenuation_bypass else "INS"
+                        base_row = [gain, f"{phase:.1f}", gain, f"{phase:.1f}", att_state]
+                        
+                        writer.writerow(["9.975GHz"] + base_row + [f"{gn_m2:.2f}", f"{ph_m2:.2f}", dut_temp])
+                        writer.writerow(["10GHz"] + base_row + [f"{gn_m1:.2f}", f"{ph_m1:.2f}", dut_temp])
+                        writer.writerow(["10.025GHz"] + base_row + [f"{gn_m3:.2f}", f"{ph_m3:.2f}", dut_temp])
+                        
+                        file.flush()
+                        pbar.update(1)
+
+        except KeyboardInterrupt:
+            print("\nMeasurement Stopped by User. (RF safely turning off...)")
+
+        finally:
+            try:
+                pna.rf_off()
+            except:
+                pass
+
+            target_channel.tx_enable = False
+            target_channel.pa_bias_on = 0.0
+            set_tx_power_direct(device, ch_num, 0x00, False)
+            device.latch_tx_settings()
+            
+            pna.close()
+
+        # Append Summary to CSV
+        end_time = datetime.now()
+        duration = round((end_time - start_time).total_seconds(), 2)
+        writer.writerow([])
+        writer.writerow(["End Date", end_time.strftime("%Y-%m-%d")])
+        writer.writerow(["End Time", end_time.strftime("%H:%M:%S")])
+        writer.writerow(["Duration (sec)", duration])
+        
+    print(f"\nCSV saved to: {file_name}")
